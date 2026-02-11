@@ -70,6 +70,9 @@ func (i *cecTranslator) desiredHTTPConnectionManager(name, routeName string) (ci
 		UpgradeConfigs: []*httpConnectionManagerv3.HttpConnectionManager_UpgradeConfig{
 			{UpgradeType: "websocket"},
 		},
+		Http2ProtocolOptions: &envoy_config_core.Http2ProtocolOptions{
+			AllowConnect: true,
+		},
 		CommonHttpProtocolOptions: &envoy_config_core.HttpProtocolOptions{
 			MaxStreamDuration: &durationpb.Duration{
 				Seconds: 0,
