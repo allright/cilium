@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Cilium
+
+package types
+
+import (
+	"context"
+
+	"github.com/cilium/cilium/pkg/datapath/loader/metrics"
+)
+
+type Orchestrator interface {
+	Reinitialize(ctx context.Context) error
+
+	DatapathInitialized() <-chan struct{}
+	ReloadDatapath(ctx context.Context, ep Endpoint, stats *metrics.SpanStat) error
+	EndpointHash(cfg Config) (string, error)
+	Unload(ep Endpoint)
+}

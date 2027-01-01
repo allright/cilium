@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Cilium
+
+package ipamcell
+
+import (
+	"fmt"
+	"log/slog"
+
+	"github.com/cilium/hive/cell"
+	"github.com/cilium/hive/job"
+	"github.com/cilium/statedb"
+
+	ipamrestapi "github.com/cilium/cilium/api/v1/server/restapi/ipam"
+	"github.com/cilium/cilium/daemon/k8s"
+	"github.com/cilium/cilium/pkg/debug"
+	"github.com/cilium/cilium/pkg/endpointmanager"
+	"github.com/cilium/cilium/pkg/ipam"
+	ipamapi "github.com/cilium/cilium/pkg/ipam/api"
+	ipamMetadata "github.com/cilium/cilium/pkg/ipam/metadata"
+	"github.com/cilium/cilium/pkg/ipam/podippool"
+	k8sResources "github.com/cilium/cilium/pkg/k8s"
+	k8sClient "github.com/cilium/cilium/pkg/k8s/client"
+	"github.com/cilium/cilium/pkg/k8s/watchers"
+	"github.com/cilium/cilium/pkg/metrics"
+	"github.com/cilium/cilium/pkg/node"
+	"github.com/cilium/cilium/pkg/nodediscovery"
+	"github.com/cilium/cilium/pkg/option"
+)
+
+// Cell provides access to the IP address management
+var Cell = cell.Module(
+	"ipam",
+	"IP Address Management",
+
+	cell.Config(ipam.DefaultConfig),
+	cell.Invoke(ipam.Config.Validate),
+
+	cell.Provide(newIPAMInitializer),
+
+	cell.Provide(newIPAddressManager),
+	cell.Provide(newIPAMAPIHandler),
+	cell.Provide(k8sResources.CiliumPodIPPoolResource),
+	podippool.TableCell,
+
+	// IPAM metadata manager, determines which IPAM pool a pod should allocate from
+	ipamMetadata.Cell,
+
+	// Multi-pool IPAM metrics
+	metrics.Metric(ipam.NewMultiPoolMetrics),
+)
+
+type ipamParams struct {
+	cell.In
+
+	Logger *slog.Logger
+
+	AgentConfig *option.DaemonConfig
+
+	NodeAddressing      node.Addressing
+	LocalNodeStore      *node.LocalNodeStore
+	K8sEventReporter    *watchers.K8sEventReporter
+	NodeResource        k8s.LocalCiliumNodeResource
+	Clientset           k8sClient.Clientset
+	IPAMMetadataManager ipamMetadata.Manager
+	NodeDiscovery       *nodediscovery.NodeDiscovery
+	EndpointManager     endpointmanager.EndpointManager
+
+	JobGroup   job.Group
+	DB         *statedb.DB
+	PodIPPools statedb.Table[podippool.LocalPodIPPool]
+
+	// CloudProviders are the cloud-specific customizations of the multi-pool
+	// allocator, contributed by the pkg/{cloud}/agent cells. All of them are
+	// registered unconditionally; at most one matches the configured IPAM mode.
+	CloudProviders []ipam.CloudProvider `group:"ipam-cloud-providers"`
+
+	MultiPoolMetrics ipam.MultiPoolMetrics
+}
+
+func newIPAddressManager(params ipamParams, c ipam.Config) (*ipam.IPAM, error) {
+	if c.OnlyMasqueradeDefaultPool && !params.AgentConfig.EnableBPFMasquerade {
+		return nil, fmt.Errorf("--%s requires --enable-bpf-masquerade to be enabled", ipam.OnlyMasqueradeDefaultPoolName)
+	}
+
+	cloudProviders := make(map[string]ipam.CloudProvider, len(params.CloudProviders))
+	for _, provider := range params.CloudProviders {
+		if provider == nil {
+			continue
+		}
+		if existing, ok := cloudProviders[provider.Mode()]; ok {
+			return nil, fmt.Errorf("IPAM mode %s is claimed by two cloud providers, %T and %T",
+				provider.Mode(), existing, provider)
+		}
+		cloudProviders[provider.Mode()] = provider
+	}
+
+	ipam := ipam.NewIPAM(ipam.NewIPAMParams{
+		Logger:           params.Logger,
+		NodeAddressing:   params.NodeAddressing,
+		AgentConfig:      params.AgentConfig,
+		NodeDiscovery:    params.NodeDiscovery,
+		LocalNodeStore:   params.LocalNodeStore,
+		K8sEventReg:      params.K8sEventReporter,
+		NodeResource:     params.NodeResource,
+		Clientset:        params.Clientset,
+		Metadata:         params.IPAMMetadataManager,
+		DB:               params.DB,
+		JobGroup:         params.JobGroup,
+		PodIPPools:       params.PodIPPools,
+		Config:           c,
+		CloudProviders:   cloudProviders,
+		MultiPoolMetrics: params.MultiPoolMetrics,
+	})
+
+	debug.RegisterStatusObject("ipam", ipam)
+
+	params.EndpointManager.Subscribe(ipam)
+
+	return ipam, nil
+}
+
+type ipamAPIHandlerParams struct {
+	cell.In
+
+	Logger          *slog.Logger
+	DaemonConfig    *option.DaemonConfig
+	IPAM            *ipam.IPAM
+	LocalNodeStore  *node.LocalNodeStore
+	EndpointManager endpointmanager.EndpointManager
+}
+
+type ipamAPIHandlerOut struct {
+	cell.Out
+
+	IpamDeleteIpamIPHandler ipamrestapi.DeleteIpamIPHandler
+	IpamPostIpamHandler     ipamrestapi.PostIpamHandler
+	IpamPostIpamIPHandler   ipamrestapi.PostIpamIPHandler
+}
+
+func newIPAMAPIHandler(params ipamAPIHandlerParams) ipamAPIHandlerOut {
+	return ipamAPIHandlerOut{
+		IpamDeleteIpamIPHandler: &ipamapi.IpamDeleteIpamIPHandler{
+			IPAM:            params.IPAM,
+			EndpointManager: params.EndpointManager,
+		},
+		IpamPostIpamHandler: &ipamapi.IpamPostIpamHandler{
+			DaemonConfig:   params.DaemonConfig,
+			Logger:         params.Logger,
+			IPAM:           params.IPAM,
+			LocalNodeStore: params.LocalNodeStore,
+		},
+		IpamPostIpamIPHandler: &ipamapi.IpamPostIpamIPHandler{
+			IPAM: params.IPAM,
+		},
+	}
+}

@@ -1,0 +1,818 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Cilium
+
+package reconciler
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"testing"
+
+	"github.com/cilium/hive/hivetest"
+	"github.com/cilium/statedb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+
+	"github.com/cilium/cilium/pkg/bgp/agent/signaler"
+	"github.com/cilium/cilium/pkg/bgp/gobgp"
+	"github.com/cilium/cilium/pkg/bgp/manager/instance"
+	"github.com/cilium/cilium/pkg/bgp/types"
+	"github.com/cilium/cilium/pkg/datapath/tables"
+	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+)
+
+func TestDefaultGatewayReconciler_Basic(t *testing.T) {
+	// Test basic functionality
+	reconciler := &DefaultGatewayReconciler{
+		logger: hivetest.Logger(t),
+	}
+
+	// Test Name and Priority
+	assert.Equal(t, "DefaultGateway", reconciler.Name())
+	assert.Equal(t, 10, reconciler.Priority())
+
+	// Test Init and Cleanup
+	bgpInstance := &instance.BGPInstance{Name: "test-instance"}
+	err := reconciler.Init(bgpInstance)
+	assert.NoError(t, err)
+	reconciler.Cleanup(bgpInstance)
+}
+
+func TestDefaultGatewayReconciler_Reconcile(t *testing.T) {
+	req := require.New(t)
+
+	// Test data
+	defaultRouteTable := []*tables.Route{
+		defaultRouteEntry("192.168.0.3", 123, 100),
+		defaultRouteEntry("192.168.0.4", 124, 200),
+		defaultRouteEntry("fd00:10:0:1::1", 124, 200),
+	}
+
+	table := []struct {
+		name             string
+		routes           []*tables.Route
+		newRoutes        []*tables.Route
+		peers            []v2.CiliumBGPNodePeer
+		expectedPeers    []v2.CiliumBGPNodePeer
+		newPeers         []v2.CiliumBGPNodePeer
+		expectedNewPeers []v2.CiliumBGPNodePeer
+		err              error
+	}{
+		{
+			name:   "default gateway no change",
+			routes: defaultRouteTable,
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-3",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-3",
+					PeerAddress: ptr.To[string]("192.168.0.3"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			newPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-3",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedNewPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-3",
+					PeerAddress: ptr.To[string]("192.168.0.3"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			name:   "add ipv4 default gateway peer",
+			routes: defaultRouteTable,
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-1",
+					PeerAddress: ptr.To[string]("192.168.0.1"),
+					PeerASN:     ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-1",
+					PeerAddress: ptr.To[string]("192.168.0.1"),
+					PeerASN:     ptr.To[int64](64124),
+				},
+			},
+			newPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-3",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedNewPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-3",
+					PeerAddress: ptr.To[string]("192.168.0.3"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			name:   "add ipv6 default gateway peer",
+			routes: defaultRouteTable,
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-2",
+					PeerAddress: ptr.To[string]("192.168.0.2"),
+					PeerASN:     ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-2",
+					PeerAddress: ptr.To[string]("192.168.0.2"),
+					PeerASN:     ptr.To[int64](64124),
+				},
+			},
+			newPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-4",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv6",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedNewPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-4",
+					PeerAddress: ptr.To[string]("fd00:10:0:1::1"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv6",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			// An absent interface leaves the peer address unresolved. The RA
+			// sender reads the interface directly from autoDiscovery.
+			name:   "unnumbered peer waits for configured interface",
+			routes: defaultRouteTable,
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-unnum",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode:       v2.BGPUnnumberedMode,
+						Unnumbered: &v2.BGPUnnumbered{Interface: "net0"},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-unnum",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode:       v2.BGPUnnumberedMode,
+						Unnumbered: &v2.BGPUnnumbered{Interface: "net0"},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			newPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-unnum",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode:       v2.BGPUnnumberedMode,
+						Unnumbered: &v2.BGPUnnumbered{Interface: "net0"},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedNewPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-unnum",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode:       v2.BGPUnnumberedMode,
+						Unnumbered: &v2.BGPUnnumbered{Interface: "net0"},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			name:   "update priority of default route",
+			routes: defaultRouteTable,
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-3",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-3",
+					PeerAddress: ptr.To[string]("192.168.0.3"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			newRoutes: []*tables.Route{
+				defaultRouteEntry("192.168.0.3", 123, 200),
+				defaultRouteEntry("192.168.0.4", 124, 100),
+			},
+			newPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-3",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedNewPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-3",
+					PeerAddress: ptr.To[string]("192.168.0.4"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			// A real default route in the main table is not beaten by a route in
+			// another table, however good the other one's metric. The main-table route
+			// deliberately carries the worse metric here, so what decides the outcome
+			// is the filter and not the ordering by metric.
+			name: "prefers the main-table default route over one in another table",
+			routes: []*tables.Route{
+				{
+					// local table: a metric-0 "local default" over the wrong device
+					Table:     2004,
+					Type:      tables.RTN_LOCAL,
+					Scope:     tables.RT_SCOPE_HOST,
+					Dst:       ipv4Default,
+					Gw:        netip.MustParseAddr("192.168.0.9"),
+					LinkIndex: 123,
+					Priority:  0,
+				},
+				{
+					// Cilium's own table: a default route by way of cilium_host
+					Table:     2005,
+					Type:      tables.RTN_UNICAST,
+					Dst:       ipv4Default,
+					Gw:        netip.MustParseAddr("10.0.5.160"),
+					LinkIndex: 124,
+					Priority:  0,
+				},
+				defaultRouteEntry("192.168.0.3", 123, 1024),
+			},
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-tables-pref",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name:        "peer-tables-pref",
+					PeerAddress: ptr.To[string]("192.168.0.3"),
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+		{
+			// A node runs default routes in tables other than main - Cilium installs one
+			// by way of cilium_host, and a local table holds a metric-0 "default dev lo".
+			// Neither is the way off the node, so with no main-table unicast default
+			// route there is nothing to discover at all.
+			name: "ignores default routes outside the main table",
+			routes: []*tables.Route{
+				{
+					// local table: "local default dev lo" with the best metric
+					Table:     2004,
+					Type:      tables.RTN_LOCAL,
+					Scope:     tables.RT_SCOPE_HOST,
+					Dst:       ipv4Default,
+					Gw:        netip.MustParseAddr("192.168.0.9"),
+					LinkIndex: 123,
+					Priority:  0,
+				},
+				{
+					// Cilium's own table: a default route by way of cilium_host
+					Table:     2005,
+					Type:      tables.RTN_UNICAST,
+					Dst:       ipv4Default,
+					Gw:        netip.MustParseAddr("10.0.5.160"),
+					LinkIndex: 124,
+					Priority:  0,
+				},
+			},
+			peers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-tables",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			// A nil PeerAddress: no gateway was discovered.
+			expectedPeers: []v2.CiliumBGPNodePeer{
+				{
+					Name: "peer-tables",
+					AutoDiscovery: &v2.BGPAutoDiscovery{
+						Mode: v2.BGPDefaultGatewayMode,
+						DefaultGateway: &v2.DefaultGateway{
+							AddressFamily: "ipv4",
+						},
+					},
+					PeerASN: ptr.To[int64](64124),
+				},
+			},
+			err: nil,
+		},
+	}
+
+	for _, tt := range table {
+		t.Run(tt.name, func(t *testing.T) {
+			// Setup BGP instance
+			testInstance, err := setupBGPInstance(hivetest.Logger(t))
+			req.NoError(err)
+
+			t.Cleanup(func() {
+				testInstance.Router.Stop(context.Background(), types.StopRequest{FullDestroy: true})
+			})
+
+			// Setup state database
+			db, err := setupStateDB(tt.routes)
+			req.NoError(err)
+
+			txn := db.ReadTxn()
+			routeTable := db.GetTable(txn, "routes").(statedb.Table[*tables.Route])
+			deviceTable := db.GetTable(txn, "devices").(statedb.Table[*tables.Device])
+			neighborTable := db.GetTable(txn, "neighbors").(statedb.Table[*tables.Neighbor])
+
+			// Create reconciler
+			reconciler := &DefaultGatewayReconciler{
+				logger:      hivetest.Logger(t),
+				DB:          db,
+				routeTable:  routeTable,
+				deviceTable: deviceTable,
+			}
+
+			unnumbered := &UnnumberedReconciler{
+				logger: hivetest.Logger(t), DB: db,
+				deviceTable: deviceTable, neighborTable: neighborTable,
+			}
+			defer unnumbered.Cleanup(testInstance)
+
+			// Test initial reconciliation
+			desiredConfig := &v2.CiliumBGPNodeInstance{
+				Name:  "test-instance",
+				Peers: tt.peers,
+			}
+
+			reconcileParams := ReconcileParams{
+				BGPInstance:   testInstance,
+				DesiredConfig: desiredConfig,
+				CiliumNode: &v2.CiliumNode{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "bgp-node",
+					},
+				},
+			}
+
+			err = reconciler.Init(testInstance)
+			req.NoError(err)
+			defer reconciler.Cleanup(testInstance)
+
+			err = reconciler.Reconcile(context.Background(), reconcileParams)
+			req.NoError(err)
+			req.NoError(unnumbered.Reconcile(context.Background(), reconcileParams))
+
+			// Validate initial peers
+			validatePeers(req, tt.expectedPeers, desiredConfig.Peers)
+
+			// Test updated reconciliation
+			routes := tt.routes
+			if tt.newRoutes != nil {
+				routes = tt.newRoutes
+			}
+
+			db, err = setupStateDB(routes)
+			req.NoError(err)
+
+			txn = db.ReadTxn()
+			routeTable = db.GetTable(txn, "routes").(statedb.Table[*tables.Route])
+			deviceTable = db.GetTable(txn, "devices").(statedb.Table[*tables.Device])
+			neighborTable = db.GetTable(txn, "neighbors").(statedb.Table[*tables.Neighbor])
+
+			reconciler.DB = db
+			reconciler.routeTable = routeTable
+			reconciler.deviceTable = deviceTable
+			unnumbered.DB = db
+			unnumbered.deviceTable = deviceTable
+			unnumbered.neighborTable = neighborTable
+
+			desiredConfig = &v2.CiliumBGPNodeInstance{
+				Name:  "test-instance",
+				Peers: tt.newPeers,
+			}
+
+			reconcileParams = ReconcileParams{
+				BGPInstance:   testInstance,
+				DesiredConfig: desiredConfig,
+				CiliumNode: &v2.CiliumNode{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "bgp-node",
+					},
+				},
+			}
+
+			err = reconciler.Reconcile(context.Background(), reconcileParams)
+			req.NoError(err)
+			req.NoError(unnumbered.Reconcile(context.Background(), reconcileParams))
+
+			// Validate updated peers
+			validatePeers(req, tt.expectedNewPeers, desiredConfig.Peers)
+		})
+	}
+}
+
+func TestDefaultGatewayTrackerObserver(t *testing.T) {
+	table := []struct {
+		name      string
+		route     *tables.Route
+		isDefault bool
+		err       error
+	}{
+		{
+			name: "IPv4 default route",
+			route: &tables.Route{
+				Table:     tables.RT_TABLE_MAIN,
+				LinkIndex: 1,
+				Dst:       ipv4Default,
+				Gw:        netip.MustParseAddr("192.168.1.1"),
+				Priority:  100,
+			},
+			isDefault: true,
+		},
+		{
+			name: "IPv6 default route",
+			route: &tables.Route{
+				Table:     tables.RT_TABLE_MAIN,
+				LinkIndex: 1,
+				Dst:       ipv6Default,
+				Gw:        netip.MustParseAddr("2001:db8::1"),
+				Priority:  100,
+			},
+			isDefault: true,
+		},
+		{
+			name: "Non-default IPv4 route",
+			route: &tables.Route{
+				Table:     tables.RT_TABLE_MAIN,
+				LinkIndex: 1,
+				Dst:       netip.MustParsePrefix("10.0.0.0/24"),
+				Gw:        netip.MustParseAddr("192.168.1.1"),
+				Priority:  100,
+			},
+			isDefault: false,
+		},
+		{
+			name: "Non-default IPv6 route",
+			route: &tables.Route{
+				Table:     tables.RT_TABLE_MAIN,
+				LinkIndex: 1,
+				Dst:       netip.MustParsePrefix("fd00:10:0:1::/64"),
+				Gw:        netip.MustParseAddr("fd00:10:0:1::1"),
+				Priority:  100,
+			},
+			isDefault: false,
+		},
+	}
+	for _, tt := range table {
+		t.Run(tt.name, func(t *testing.T) {
+			signaler := signaler.NewBGPCPSignaler()
+			logger := hivetest.Logger(t)
+
+			// Get the observer function
+			observerFunc := routeChangeTrackerObserver(signaler, logger)
+
+			// Call the observer function with the test route
+			err := observerFunc(context.Background(), statedb.Change[*tables.Route]{
+				Object:   tt.route,
+				Revision: 1,
+				Deleted:  false,
+			})
+			require.NoError(t, err)
+
+			// Check if an event was triggered by checking if there's a signal in the channel
+			select {
+			case <-signaler.Sig:
+				if !tt.isDefault {
+					t.Fatal("Unexpected signal received for non-default route")
+				}
+				// Success - we received a signal and its a default route
+			default:
+				if tt.isDefault {
+					t.Fatal("Expected signal was not received")
+				}
+				// Success - we didn't receive a signal and its not a default route
+			}
+		})
+	}
+}
+
+func TestDeviceChangeTrackerObserver(t *testing.T) {
+	table := []struct {
+		name   string
+		device *tables.Device
+	}{
+		{
+			name: "Device change",
+			device: &tables.Device{
+				Name:       "net0",
+				Index:      1,
+				OperStatus: "up",
+			},
+		},
+	}
+	for _, tt := range table {
+		t.Run(tt.name, func(t *testing.T) {
+			signaler := signaler.NewBGPCPSignaler()
+			logger := hivetest.Logger(t)
+
+			// Get the observer function
+			observerFunc := deviceChangeTrackerObserver(signaler, logger)
+
+			// Call the observer function with the test device
+			err := observerFunc(context.Background(), statedb.Change[*tables.Device]{
+				Object:   tt.device,
+				Revision: 1,
+				Deleted:  false,
+			})
+			require.NoError(t, err)
+
+			// Check if an event was triggered by checking if there's a signal in the channel
+			select {
+			case <-signaler.Sig:
+				// Success - we received a signal and its a device change
+			default:
+				t.Fatal("Expected signal was not received")
+			}
+		})
+	}
+}
+
+func setupBGPInstance(logger *slog.Logger) (*instance.BGPInstance, error) {
+	// our test BgpServer with our original router ID and local port
+	srvParams := types.ServerParameters{
+		Global: types.BGPGlobal{
+			ASN:        64125,
+			RouterID:   "127.0.0.1",
+			ListenPort: -1,
+		},
+	}
+
+	testInstance, err := instance.NewBGPInstance(context.Background(), gobgp.NewRouterProvider(), logger, "test-instance", srvParams)
+	return testInstance, err
+}
+
+// defaultRouteEntry builds a main-table unicast default route, the shape the reconciler
+// selects from. The default route it covers follows the family of the gateway.
+func defaultRouteEntry(gw string, linkIndex, priority int) *tables.Route {
+	addr := netip.MustParseAddr(gw)
+	dst := ipv6Default
+	if addr.Is4() {
+		dst = ipv4Default
+	}
+	return &tables.Route{
+		Table:     tables.RT_TABLE_MAIN,
+		Type:      tables.RTN_UNICAST,
+		Dst:       dst,
+		Gw:        addr,
+		LinkIndex: linkIndex,
+		Priority:  priority,
+	}
+}
+
+// unnumberedPeer builds an unnumbered peer peering over the named interface.
+func unnumberedPeer(name, iface string) v2.CiliumBGPNodePeer {
+	return v2.CiliumBGPNodePeer{
+		Name: name,
+		AutoDiscovery: &v2.BGPAutoDiscovery{
+			Mode:       v2.BGPUnnumberedMode,
+			Unnumbered: &v2.BGPUnnumbered{Interface: iface},
+		},
+		PeerASN: ptr.To[int64](64124),
+	}
+}
+
+// peerNeighbor builds the neighbor table entry an unnumbered peer is discovered from: a
+// reachable IPv6 link-local neighbor that announced itself as a router.
+func peerNeighbor(addr string, linkIndex int) *tables.Neighbor {
+	return &tables.Neighbor{
+		LinkIndex: linkIndex,
+		IPAddr:    netip.MustParseAddr(addr),
+		State:     tables.NUD_REACHABLE,
+		Flags:     tables.NTF_ROUTER,
+	}
+}
+
+// setupStateDB builds a state DB with the given routes and, on every device, the single
+// link-local router neighbor an unnumbered peer is discovered from.
+func setupStateDB(routes []*tables.Route) (*statedb.DB, error) {
+	var neighbors []*tables.Neighbor
+	for _, linkIndex := range []int{123, 124, 125, 126, 127, 128} {
+		neighbors = append(neighbors, peerNeighbor("fe80::1", linkIndex))
+	}
+	return setupStateDBWithNeighbors(routes, neighbors)
+}
+
+func setupStateDBWithNeighbors(routes []*tables.Route, neighbors []*tables.Neighbor) (*statedb.DB, error) {
+	// create a test statedb
+	db := statedb.New()
+
+	routeTable, err := tables.NewRouteTable(db)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create default gateway table: %w", err)
+	}
+	deviceTable, err := tables.NewDeviceTable(db)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create device table: %w", err)
+	}
+	neighborTable, err := tables.NewNeighborTable(db)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create neighbor table: %w", err)
+	}
+	txn := db.WriteTxn(routeTable, deviceTable, neighborTable)
+	for _, r := range routes {
+		routeTable.Insert(txn, r)
+	}
+	for _, n := range neighbors {
+		neighborTable.Insert(txn, n)
+	}
+
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "eth0",
+		Index:      123,
+		Flags:      net.FlagUp,
+		OperStatus: "up",
+	})
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "eth1",
+		Index:      124,
+		Flags:      net.FlagUp,
+		OperStatus: "up",
+	})
+	// Operationally unknown, which point-to-point and dummy interfaces report even
+	// when they are perfectly usable.
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "eth2",
+		Index:      125,
+		Flags:      net.FlagUp,
+		OperStatus: linkOperStateUnknown,
+	})
+	// Operationally down.
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "eth3",
+		Index:      126,
+		Flags:      net.FlagUp,
+		OperStatus: "down",
+	})
+	// Administratively down.
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "eth4",
+		Index:      127,
+		OperStatus: linkOperStateUnknown,
+	})
+	// Loopback: up and operationally unknown like any other loopback, but never a
+	// way off the node.
+	deviceTable.Insert(txn, &tables.Device{
+		Name:       "lo",
+		Index:      128,
+		Flags:      net.FlagUp | net.FlagLoopback,
+		OperStatus: linkOperStateUnknown,
+	})
+	txn.Commit()
+
+	return db, nil
+}
+
+func validatePeers(req *require.Assertions, expected, actual []v2.CiliumBGPNodePeer) {
+	req.Len(actual, len(expected))
+
+	for _, expPeer := range expected {
+		found := false
+		for _, actPeer := range actual {
+			if expPeer.Name == actPeer.Name {
+				found = true
+				if expPeer.PeerAddress != nil {
+					req.NotNil(actPeer.PeerAddress)
+					req.Equal(*expPeer.PeerAddress, *actPeer.PeerAddress)
+				} else {
+					req.Nil(actPeer.PeerAddress, "peer %s: unexpected PeerAddress", expPeer.Name)
+				}
+				if expPeer.PeerASN != nil {
+					req.NotNil(actPeer.PeerASN)
+					req.Equal(*expPeer.PeerASN, *actPeer.PeerASN)
+				} else {
+					req.Nil(actPeer.PeerASN, "peer %s: unexpected PeerASN", expPeer.Name)
+				}
+				break
+			}
+		}
+		req.True(found, "Expected peer %s not found", expPeer.Name)
+	}
+}

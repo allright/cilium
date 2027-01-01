@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/* Copyright Authors of Cilium */
+
+#include "bpf_nat_icmp.h"
+#include "bpf_nat_icmp6.h"
+
+ASSIGN_CONFIG(bool, enable_ipv4, true)
+ASSIGN_CONFIG(bool, enable_ipv6, true)
+ASSIGN_CONFIG(bool, enable_sctp, true)
+ASSIGN_CONFIG(bool, enable_nodeport, true)
+ASSIGN_CONFIG(bool, debug, true)
+ASSIGN_CONFIG(bool, enable_host_firewall, true)

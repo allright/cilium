@@ -1,0 +1,22 @@
+naming:
+  legacy: true
+layout:
+  application:
+    - name: facade
+      source: clientFacade
+      target: "{{ joinFilePath .Target .ClientPackage }}"
+      file_name: "{{ .Name }}_client.go"
+  operations:
+    - name: parameters
+      source: clientParameter
+      target: "{{ joinFilePath .Target .ClientPackage .Package }}"
+      file_name: "{{ (snakize (pascalize .Name)) }}_parameters.go"
+    - name: responses
+      source: clientResponse
+      target: "{{ joinFilePath .Target .ClientPackage .Package }}"
+      file_name: "{{ (snakize (pascalize .Name)) }}_responses.go"
+  operation_groups:
+    - name: client
+      source: clientClient
+      target: "{{ joinFilePath .Target .ClientPackage .Name }}"
+      file_name: "{{ (snakize (pascalize .Name)) }}_client.go"
